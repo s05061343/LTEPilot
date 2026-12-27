@@ -6,6 +6,9 @@ on:
         description: Desktop run ID with completed Windows and Linux artifacts
         required: true
         type: string
+      mac_source:
+        description: Optional matching Desktop run with universal macOS build
+        type: string
 permissions:
   contents: read
   actions: read
@@ -47,9 +50,33 @@ jobs:
           cd out
           test -f LTEPilot-Portable-x64.zip
           ls *.msi *.exe *.AppImage *.deb
-          sha256sum * > SHA256SUMS.txt
-          gh release create "v$version" --target "$sha" --title "LTEPilot $version" --notes-file ../CHANGELOG.md ./*
+          sha256sum LTEPilot* > SHA256SUMS.txt
+          gh release create "v$version" --target "$GITHUB_SHA" --title "LTEPilot $version" --notes-file ../CHANGELOG.md LTEPilot* SHA256SUMS.txt
+  attach:
+    needs: publish
+    if: inputs.mac_source != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.mac_source }}
+          SHA: ${{ needs.publish.outputs.sha }}
+          TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE" | jq -e --arg sha "$SHA" '.head_branch=="main" and .event=="push" and .path==".github/workflows/release.yml" and .head_sha==$sha'
+          gh run watch "$SOURCE" --exit-status --interval 30
+          gh run download "$SOURCE" -n universal-apple-darwin -D out
+          cd out
+          sha256sum LTEPilot*.dmg > macOS-SHA256.txt
+          gh release upload "$TAG" LTEPilot*.dmg macOS-SHA256.txt
   mac:
+    if: inputs.mac_source == ''
     needs: publish
     runs-on: macos-15-intel
     permissions:

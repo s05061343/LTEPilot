@@ -49,7 +49,7 @@ jobs:
         run: |
           mkdir artifacts
           cd src-tauri/target/${{ matrix.target }}/release
-          find bundle -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) -exec cp {} ../../../../artifacts/ \;
+          find bundle -type f -name "LTEPilot*" \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) -exec cp {} ../../../../artifacts/ \;
       - if: matrix.target == 'x86_64-pc-windows-msvc'
         run: Compress-Archive -Path src-tauri/target/x86_64-pc-windows-msvc/release/ltepilot.exe -DestinationPath artifacts/LTEPilot-Portable-x64.zip
       - uses: actions/upload-artifact@v4
