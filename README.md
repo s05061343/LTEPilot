@@ -28,3 +28,5 @@ npm ci 會從 logo.svg 生成圖示。core/ 為獨立通訊模組，src-tauri/ �
 主分支推送會建置測試包。手動執行 Desktop 工作流程會在全部平台成功後建立對應版本的 Release。正式簽章、公證和自動更新尚未啟用。
 
 若 macOS 執行器長時間排隊，可在 Windows 與 Linux 三項工作均成功後，停止原本排隊的發布工作流程，手動執行 Resume desktop release。輸入原始 Desktop 手動執行編號，工作流程會核對來源、程式碼與建置狀態，以已驗證程式碼相同的目前主分支提交建立版本。可指定同一來源提交的 push 建置編號，待檢查成功後附加通用 DMG。留空則在 Intel 執行器重新建置。
+
+維護者也可在 main 更新 `.github/workflows/release-sources.json` 內的 desktop 與 mac 建置編號以觸發同一接續流程。

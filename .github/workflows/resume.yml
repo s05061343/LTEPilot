@@ -1,5 +1,8 @@
 name: Resume desktop release
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-sources.json']
   workflow_dispatch:
     inputs:
       source:
@@ -32,6 +35,7 @@ jobs:
           SOURCE: ${{ inputs.source }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then SOURCE=$(jq -r .desktop .github/workflows/release-sources.json); fi
           [[ "$SOURCE" =~ ^[0-9]+$ ]]
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE")
           echo "$run" | jq -e '.head_branch=="main" and .event=="workflow_dispatch" and .path==".github/workflows/release.yml"'
@@ -54,7 +58,7 @@ jobs:
           gh release create "v$version" --target "$GITHUB_SHA" --title "LTEPilot $version" --notes-file ../CHANGELOG.md LTEPilot* SHA256SUMS.txt
   attach:
     needs: publish
-    if: inputs.mac_source != ''
+    if: github.event_name == 'push' || inputs.mac_source != ''
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -68,6 +72,7 @@ jobs:
           TAG: ${{ needs.publish.outputs.tag }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then SOURCE=$(jq -r .mac .github/workflows/release-sources.json); fi
           [[ "$SOURCE" =~ ^[0-9]+$ ]]
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE" | jq -e --arg sha "$SHA" '.head_branch=="main" and .event=="push" and .path==".github/workflows/release.yml" and .head_sha==$sha'
           gh run watch "$SOURCE" --exit-status --interval 30
@@ -76,7 +81,7 @@ jobs:
           sha256sum LTEPilot*.dmg > macOS-SHA256.txt
           gh release upload "$TAG" LTEPilot*.dmg macOS-SHA256.txt
   mac:
-    if: inputs.mac_source == ''
+    if: github.event_name == 'workflow_dispatch' && inputs.mac_source == ''
     needs: publish
     runs-on: macos-15-intel
     permissions:
