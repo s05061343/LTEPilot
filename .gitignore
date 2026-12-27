@@ -1,0 +1,12 @@
+node_modules/
+dist/
+target/
+gen/
+*.db
+*.db-*
+.env*
+*.key
+*.pem
+*.log
+.DS_Store
+src-tauri/icons/

@@ -1,0 +1,77 @@
+name: Desktop
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            bundles: nsis
+          - os: macos-latest
+            target: universal-apple-darwin
+            bundles: dmg
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin,aarch64-apple-darwin' || matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            core
+            src-tauri
+          key: ${{ matrix.target }}
+      - run: npm ci
+      - run: cargo test --locked --manifest-path core/Cargo.toml
+      - run: npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+      - shell: bash
+        run: |
+          mkdir artifacts
+          cd src-tauri/target/${{ matrix.target }}/release
+          find bundle -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) -exec cp {} ../../../../artifacts/ \;
+      - if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: Compress-Archive -Path src-tauri/target/x86_64-pc-windows-msvc/release/ltepilot.exe -DestinationPath artifacts/LTEPilot-Portable-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: artifacts/
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - run: |
+          version=$(node -p 'require("./package.json").version')
+          cd out
+          sha256sum * > SHA256SUMS.txt
+          gh release create "v$version" --target "$GITHUB_SHA" --title "LTEPilot $version" --notes-file ../CHANGELOG.md ./*
+        env:
+          GH_TOKEN: ${{ github.token }}
