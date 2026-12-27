@@ -1,0 +1,76 @@
+name: Resume desktop release
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Desktop run ID with completed Windows and Linux artifacts
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+      sha: ${{ steps.publish.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.source }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" =~ ^[0-9]+$ ]]
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE")
+          echo "$run" | jq -e '.head_branch=="main" and .event=="workflow_dispatch" and .path==".github/workflows/release.yml"'
+          sha=$(echo "$run" | jq -r .head_sha)
+          git merge-base --is-ancestor "$sha" HEAD
+          git diff --exit-code "$sha" HEAD -- . ':!.github/workflows' ':!*.md'
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE/jobs")
+          mkdir out
+          for t in x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-unknown-linux-gnu; do
+            echo "$jobs" | jq -e --arg t "$t" 'any(.jobs[]; (.name|contains($t)) and .conclusion=="success")'
+            gh run download "$SOURCE" --name "$t" -D out
+          done
+          version=$(node -p 'require("./package.json").version')
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          cd out
+          test -f LTEPilot-Portable-x64.zip
+          ls *.msi *.exe *.AppImage *.deb
+          sha256sum * > SHA256SUMS.txt
+          gh release create "v$version" --target "$sha" --title "LTEPilot $version" --notes-file ../CHANGELOG.md ./*
+  mac:
+    needs: publish
+    runs-on: macos-15-intel
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.publish.outputs.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - run: npm ci && npm test
+      - run: npm run tauri -- build --target universal-apple-darwin --bundles dmg
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          cd src-tauri/target/universal-apple-darwin/release/bundle/dmg
+          shasum -a 256 *.dmg > macOS-SHA256.txt
+          gh release upload "$TAG" *.dmg macOS-SHA256.txt

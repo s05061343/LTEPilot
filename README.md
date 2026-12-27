@@ -26,3 +26,5 @@ npm run tauri build
 npm ci 會從 logo.svg 生成圖示。core/ 為獨立通訊模組，src-tauri/ 負責原生視窗、檔案和事件，src/ 提供操作介面。測試使用本機 HTTP 模擬裝置，未連線到真實 B525。不同電信韌體的登入協定、欄位或寫入權限可能不同。
 
 主分支推送會建置測試包。手動執行 Desktop 工作流程會在全部平台成功後建立對應版本的 Release。正式簽章、公證和自動更新尚未啟用。
+
+若 macOS 執行器長時間排隊，可在 Windows 與 Linux 三項工作均成功後，停止原本排隊的發布工作流程，手動執行 Resume desktop release。輸入原始 Desktop 手動執行編號，工作流程會核對來源、程式碼與建置狀態，先將現有成品發布至原始提交，再於 Intel 執行器建置並附加通用 DMG。

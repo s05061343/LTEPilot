@@ -2,6 +2,7 @@ name: Desktop
 on:
   push:
     branches: [main]
+    paths-ignore: ['.github/workflows/**', '**/*.md']
   workflow_dispatch:
 permissions:
   contents: read
@@ -17,7 +18,7 @@ jobs:
           - os: windows-latest
             target: aarch64-pc-windows-msvc
             bundles: nsis
-          - os: macos-latest
+          - os: macos-15-intel
             target: universal-apple-darwin
             bundles: dmg
           - os: ubuntu-22.04
