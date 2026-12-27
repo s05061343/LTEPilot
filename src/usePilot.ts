@@ -125,8 +125,10 @@ export const usePilot = defineStore("pilot", () => {
       stale.value = true;
       failures++;
       status.value = String(e);
-      if (/10800|10801|100003|12500/.test(String(e)) || failures >= 5) {
+      if (/10800|10801|認證已停止|認證未確認/.test(String(e))) {
         paused.value = true;
+        if (settings.value.auto) setAuto(false);
+        note("重新認證中止 · " + e);
         error.value = "監控已暫停，請檢查連線或重新登入。" + e;
       } else status.value += " · 等待重連";
     } finally {
@@ -147,41 +149,265 @@ export const usePilot = defineStore("pilot", () => {
       );
   }
   watch(paused, schedule);
-  async function login(password: string) {
+  type Info = {
+    mode?: Mode;
+    pending?: Mode;
+    waiting?: boolean;
+    warning?: string;
+    vaultError?: string;
+  };
+  const profile = computed(() =>
+    JSON.stringify([prefs.value.addr, prefs.value.user]),
+  );
+  function defaults() {
+    return {
+      target: "45",
+      startup: false,
+      monitor: false,
+      repair: false,
+      seconds: 30,
+      notify: true,
+    };
+  }
+  function loadSettings() {
+    return {
+      remember: false,
+      auto: false,
+      policy: defaults(),
+      ...JSON.parse(localStorage.getItem("device:" + profile.value) || "{}"),
+    } as {
+      remember: boolean;
+      auto: boolean;
+      policy: ReturnType<typeof defaults>;
+    };
+  }
+  const settings = ref(loadSettings()),
+    plan = ref({ ...settings.value.policy }),
+    remember = ref(settings.value.remember),
+    auto = ref(settings.value.auto),
+    waiting = ref(false),
+    boot = ref(false),
+    syncTarget = ref(true),
+    guardStatus = ref(""),
+    guardPaused = ref(false),
+    checked = ref(""),
+    notes = ref<string[]>(
+      JSON.parse(localStorage.getItem("journal:" + profile.value) || "[]"),
+    );
+  watch(profile, () => {
+    settings.value = loadSettings();
+    remember.value = settings.value.remember;
+    auto.value = settings.value.auto;
+    plan.value = { ...settings.value.policy };
+    notes.value = JSON.parse(
+      localStorage.getItem("journal:" + profile.value) || "[]",
+    );
+    guardStatus.value = "";
+    checked.value = "";
+    guardPaused.value = false;
+  });
+  function persist() {
+    localStorage.setItem(
+      "device:" + profile.value,
+      JSON.stringify(settings.value),
+    );
+  }
+  function note(s: string) {
+    notes.value = [
+      new Date().toLocaleString() + "　" + s,
+      ...notes.value,
+    ].slice(0, 100);
+    localStorage.setItem(
+      "journal:" + profile.value,
+      JSON.stringify(notes.value),
+    );
+  }
+  function fail(e: unknown) {
+    error.value = String(e);
+    note(error.value);
+  }
+  async function setBoot(enabled?: boolean) {
+    try {
+      boot.value = await call<boolean>("autostart", enabled ?? null);
+    } catch (e) {
+      fail("開機啟動設定無法使用 · " + e);
+    }
+  }
+  async function forget() {
+    busy.value = true;
+    try {
+      await call("forget", { addr: prefs.value.addr, user: prefs.value.user });
+      settings.value.auto =
+        auto.value =
+        settings.value.remember =
+        remember.value =
+          false;
+      persist();
+      note("已移除儲存的密碼");
+    } catch (e) {
+      fail(e);
+    } finally {
+      busy.value = false;
+      schedule();
+    }
+  }
+  function setAuto(enabled: boolean) {
+    settings.value.auto = auto.value = enabled;
+    persist();
+  }
+  async function savePlan() {
+    const next = { ...plan.value };
+    if (
+      !Number.isInteger(next.seconds) ||
+      next.seconds < 10 ||
+      next.seconds > 3600
+    ) {
+      error.value = "間隔需為 10 至 3600 的整數";
+      return;
+    }
+    busy.value = true;
+    try {
+      await call("policy", next);
+      settings.value.policy = next;
+      persist();
+      guardPaused.value = false;
+      guardStatus.value = next.monitor
+        ? "等待檢查"
+        : next.startup
+          ? "下次登入時套用"
+          : "已停用";
+      error.value = "";
+      note("已儲存守護設定 · " + label(next.target));
+    } catch (e) {
+      fail(e);
+    } finally {
+      busy.value = false;
+      schedule();
+    }
+  }
+  async function connected(info: Info) {
+    waiting.value = false;
+    logged.value = true;
+    mode.value = info.mode;
+    pending.value = info.pending;
+    paused.value = false;
+    failures = 0;
+    stale.value = false;
+    guardPaused.value = false;
+    guardStatus.value = "";
+    checked.value = "";
+    draft.value =
+      info.mode && !label(info.mode.LTEBand).startsWith("0x")
+        ? info.mode.LTEBand
+        : settings.value.policy.target;
+    note("認證成功");
+    if (info.warning) fail(info.warning);
+    if (info.vaultError) fail(info.vaultError);
+    try {
+      samples.value = (await call<Sample[]>("history")).slice(-360);
+    } catch (e) {
+      fail("已登入，但歷史紀錄載入失敗 · " + e);
+    }
+  }
+  async function login(password: string, saved = false, automatic = false) {
     if (busy.value) return;
     busy.value = true;
     error.value = "";
     epoch++;
     try {
       const { addr, user } = prefs.value;
-      const info = await call<{ mode: Mode; pending: Mode }>("login", {
+      const info = await call<Info>("login", {
         addr,
         user,
         password,
+        saved,
+        auto: automatic,
+        remember: remember.value,
+        policy: settings.value.policy,
       });
-      mode.value = info.mode;
-      pending.value = info.pending;
-      logged.value = true;
-      paused.value = false;
-      failures = 0;
-      draft.value = label(info.mode.LTEBand).startsWith("0x")
-        ? "0"
-        : info.mode.LTEBand;
-      samples.value = (await call<Sample[]>("history")).slice(-360);
+      if (info.vaultError) {
+        settings.value.auto = auto.value = false;
+        persist();
+      }
+      if (info.waiting) {
+        waiting.value = true;
+        status.value = "等待路由器上線";
+        note("暫時無法連線，將自動重試");
+        return;
+      }
+      if (!saved && remember.value && !info.vaultError) {
+        settings.value.remember = true;
+        settings.value.auto = auto.value;
+        persist();
+      }
+      if (!saved && !remember.value && settings.value.remember) {
+        await forget();
+        busy.value = true;
+      }
+      await connected(info);
     } catch (e) {
-      error.value = String(e);
+      fail(e);
+      if (automatic) {
+        if (String(e).includes("認證未確認")) setAuto(false);
+        await call("attention");
+      }
     } finally {
       busy.value = false;
-      await refresh(true);
+      await refresh();
     }
   }
+  async function init() {
+    await setBoot();
+    try {
+      await listen<{
+        mode?: Mode;
+        message: string;
+        paused: boolean;
+        changed: boolean;
+      }>("guard", ({ payload: v }) => {
+        if (!logged.value && !waiting.value) return;
+        if (v.mode) mode.value = v.mode;
+        guardPaused.value = v.paused;
+        guardStatus.value = v.message;
+        checked.value = new Date().toLocaleTimeString();
+        if (v.changed) note(v.message);
+      });
+      await listen<string>("notice-error", (e) => note(e.payload));
+      await listen<Info>("connected", async (e) => {
+        if (!waiting.value) return;
+        busy.value = true;
+        try {
+          await connected(e.payload);
+        } finally {
+          busy.value = false;
+          await refresh();
+        }
+      });
+      await listen<string>("stopped", (e) => {
+        waiting.value = false;
+        status.value = "尚未連線";
+        fail(e.payload);
+        setAuto(false);
+      });
+      if (settings.value.auto && settings.value.remember)
+        await login("", true, true);
+    } catch (e) {
+      fail("背景通訊初始化失敗 · " + e);
+    }
+  }
+  void init();
   async function logout() {
     busy.value = true;
     epoch++;
     clearTimeout(timer);
     try {
       await call("logout");
+      waiting.value = false;
       logged.value = false;
+      guardStatus.value = "";
+      checked.value = "";
+      guardPaused.value = false;
+      note("已中斷連線");
       latest.value = mode.value = pending.value = undefined;
       samples.value = [];
       rows.value = {};
@@ -210,9 +436,22 @@ export const usePilot = defineStore("pilot", () => {
       if (op === "scan" && !(await events)) throw Error("無法接收掃描事件");
       mode.value = await call<Mode>(
         op,
-        op === "scan" ? Number(prefs.value.wait) || 18 : draft.value,
+        op === "scan"
+          ? Number(prefs.value.wait) || 18
+          : { mask: draft.value, sync: syncTarget.value },
       );
       pending.value = undefined;
+      if (op === "set" && syncTarget.value) {
+        settings.value.policy.target = plan.value.target = draft.value;
+        persist();
+        guardPaused.value = false;
+        guardStatus.value = "已同步目標";
+        note("手動套用並同步 · " + label(draft.value));
+      } else if (op !== "scan") {
+        guardPaused.value = true;
+        guardStatus.value = "手動變更後暫停，儲存設定即可恢復";
+        note(guardStatus.value);
+      }
       if (op !== "set")
         progress.value =
           (failed
@@ -226,6 +465,10 @@ export const usePilot = defineStore("pilot", () => {
           label(mode.value.LTEBand);
     } catch (e) {
       error.value = String(e);
+      if (op === "set") {
+        guardPaused.value = true;
+        guardStatus.value = "套用未確認，守護已暫停";
+      }
       if (op === "scan") progress.value = "掃描中止 · 請檢查設定";
       try {
         pending.value = await call<Mode>("pending");
@@ -305,6 +548,21 @@ export const usePilot = defineStore("pilot", () => {
     }
   }
   return {
+    settings,
+    plan,
+    remember,
+    auto,
+    waiting,
+    boot,
+    syncTarget,
+    guardStatus,
+    guardPaused,
+    checked,
+    notes,
+    setBoot,
+    setAuto,
+    forget,
+    savePlan,
     prefs,
     logged,
     paused,

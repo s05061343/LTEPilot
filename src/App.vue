@@ -93,16 +93,22 @@ function scanState(b: number) {
       中斷連線</button
     ><small v-else>尚未連線</small>
   </header>
-  <form v-if="!p.logged" class="line row" @submit.prevent="login">
+  <form v-if="!p.logged && !p.waiting" class="line row" @submit.prevent="login">
     <label
       >路由器網址<input
+        :disabled="p.busy"
         v-model.trim="p.prefs.addr"
         required
         type="url" /></label
-    ><label>帳號<input required v-model.trim="p.prefs.user" /></label
+    ><label
+      >帳號<input
+        required
+        :disabled="p.busy"
+        v-model.trim="p.prefs.user" /></label
     ><label
       >密碼<input
         v-model="pw"
+        :disabled="p.busy"
         required
         type="password"
         autocomplete="off" /></label
@@ -110,6 +116,144 @@ function scanState(b: number) {
       {{ p.busy ? "連線中…" : "登入" }}
     </button>
   </form>
+  <div class="line options">
+    <template v-if="!p.logged && !p.waiting">
+      <label
+        ><input type="checkbox" :disabled="p.busy" v-model="p.remember" />
+        記住密碼</label
+      >
+      <label
+        ><input
+          type="checkbox"
+          :disabled="!p.remember || p.busy"
+          :checked="p.remember && p.auto"
+          @change="
+            p.settings.remember
+              ? p.setAuto(($event.target as HTMLInputElement).checked)
+              : (p.auto = ($event.target as HTMLInputElement).checked)
+          "
+        />
+        啟動時自動登入</label
+      >
+      <button
+        v-if="p.settings.remember"
+        :disabled="p.busy"
+        @click="p.login('', true)"
+      >
+        使用已存密碼
+      </button>
+    </template>
+    <label v-if="p.logged && p.settings.remember"
+      ><input
+        type="checkbox"
+        :disabled="p.busy"
+        :checked="p.settings.auto"
+        @change="p.setAuto(($event.target as HTMLInputElement).checked)"
+      />
+      啟動時自動登入</label
+    >
+    <button
+      v-if="p.settings.remember && !p.waiting"
+      :disabled="p.busy"
+      @click="p.forget"
+    >
+      忘記密碼
+    </button>
+    <label
+      ><input
+        type="checkbox"
+        :checked="p.boot"
+        @change="p.setBoot(($event.target as HTMLInputElement).checked)"
+      />
+      開機後登入桌面時啟動至系統匣</label
+    >
+    <template v-if="p.waiting"
+      ><em>等待 B525 上線中…</em
+      ><button @click="p.logout">停止等待</button></template
+    >
+  </div>
+  <details class="watcher">
+    <summary>
+      頻段守護　<em>{{
+        p.logged
+          ? p.scanning
+            ? "掃描中，守護暫停"
+            : p.guardPaused
+              ? "已暫停"
+              : p.settings.policy.monitor
+                ? "監測中"
+                : p.settings.policy.startup
+                  ? "登入時套用"
+                  : "未啟用"
+          : "未連線"
+      }}</em
+      >　{{ label(p.settings.policy.target) }}　<small
+        >{{ p.checked }} {{ p.guardStatus }}</small
+      >
+    </summary>
+    <fieldset :disabled="!p.logged || p.busy || !!p.pending">
+      <div class="options">
+        <label
+          ><input type="checkbox" v-model="p.plan.startup" /> 登入時套用</label
+        >
+        <label
+          ><input type="checkbox" v-model="p.plan.monitor" /> 定期監測</label
+        >
+        <label
+          ><input
+            type="checkbox"
+            v-model="p.plan.repair"
+            :disabled="!p.plan.monitor"
+          />
+          偏離時自動修復</label
+        >
+        <label
+          ><input type="checkbox" v-model="p.plan.notify" /> 桌面通知</label
+        >
+        <label
+          >每
+          <input
+            type="number"
+            min="10"
+            max="3600"
+            v-model.number="p.plan.seconds"
+          />
+          秒</label
+        >
+      </div>
+      <div class="options">
+        <strong style="font-size: 15px">守護目標</strong>
+        <select aria-label="守護目標" v-model="p.plan.target">
+          <option
+            v-for="m in [...new Set([...p.presets, p.plan.target, all])]"
+            :key="m"
+            :value="m"
+          >
+            {{ label(m) }}
+          </option>
+        </select>
+        <button :disabled="p.draft === '0'" @click="p.plan.target = p.draft">
+          帶入目前選擇
+        </button>
+        <button class="primary" @click="p.savePlan">
+          {{ p.guardPaused ? "儲存並恢復守護" : "儲存守護設定" }}
+        </button>
+      </div>
+    </fieldset>
+    <small
+      >登入時套用會在下次登入生效。啟用自動修復後會立即比對，必要時寫入 LTE
+      only，可能短暫斷線。連續修復失敗三次會暫停。</small
+    >
+  </details>
+  <details class="watcher">
+    <summary>
+      登入與修復紀錄　<small>{{ p.notes[0] || "尚無紀錄" }}</small>
+    </summary>
+    <div style="max-height: 180px; overflow: auto">
+      <div v-for="(n, i) in p.notes" :key="i">{{ n }}</div>
+    </div>
+  </details>
+
   <div class="line">
     <h1>連線總覽</h1>
     <span
@@ -306,8 +450,8 @@ function scanState(b: number) {
     </section>
   </main>
   <footer>
-    <small>關閉視窗會保留在系統匣　·　密碼僅保留在本次連線的記憶體</small
-    ><small>LTEPilot 1.0.0</small>
+    <small>關閉視窗會保留在系統匣　·　勾選記住密碼後使用系統憑證庫</small
+    ><small>LTEPilot 1.1.0</small>
   </footer>
   <dialog ref="dialog">
     <h2>
@@ -328,6 +472,10 @@ function scanState(b: number) {
             label(action === "recover" ? p.pending?.LTEBand : p.draft)
       }}
     </p>
+    <label v-if="action === 'set'"
+      ><input type="checkbox" v-model="p.syncTarget" />
+      同步更新守護目標（取消勾選會暫停本次守護）</label
+    >
     <p>切換期間連線可能中斷。</p>
     <div class="line">
       <button @click="dialog?.close()">取消</button

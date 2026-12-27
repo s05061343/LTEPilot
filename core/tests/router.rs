@@ -1,4 +1,6 @@
+use ltepilot_core::guard::{Action, Policy, Watch};
 use ltepilot_core::{Mode, Router, ALL};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -22,6 +24,10 @@ async fn roundtrip() {
     let url = format!("http://{}", l.local_addr().unwrap());
     let fail = Arc::new(AtomicBool::new(false));
     let deny = fail.clone();
+    let posts = Arc::new(AtomicUsize::new(0));
+    let count = posts.clone();
+    let reject = Arc::new(AtomicBool::new(false));
+    let bad = reject.clone();
     let server = tokio::spawn(async move {
         let mut mode =
             "<NetworkMode>00</NetworkMode><NetworkBand>FFFF</NetworkBand><LTEBand>45</LTEBand>"
@@ -55,6 +61,12 @@ async fn roundtrip() {
                     "<SesInfo>SessionID=abc</SesInfo><TokInfo>token</TokInfo>"
                 }
                 "/api/user/login" => {
+                    if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        error = "125002"
+                    }
+                    if bad.load(Ordering::SeqCst) {
+                        error = "108006"
+                    }
                     assert!(s.contains("<Password>NDIwNzAxM2VjNzA3ZDVkNDYyZGU0MTJkZjU5NWM4MmFhZmI2OTk3ODFjMTA0ZTM5N2MzZGNiOWYwYzhmNDE5Nw==</Password>"));
                     "OK"
                 }
@@ -132,9 +144,60 @@ async fn roundtrip() {
     let r = router();
     r.login().await.unwrap();
     assert_eq!(r.pending().unwrap().unwrap(), old);
+    let mut hold = Watch::default();
+    let check = Policy {
+        target: "45".into(),
+        startup: false,
+        monitor: true,
+        repair: true,
+        seconds: 30,
+        notify: true,
+    };
+    assert!(hold.check(&r, &check).await.unwrap_err().contains("掃描"));
+    assert!(hold.paused);
     r.recover().await.unwrap();
     assert!(r.pending().unwrap().is_none());
     assert_eq!(r.mode().await.unwrap(), old);
+    let mut w = Watch::default();
+    let mut p = Policy {
+        target: "45".into(),
+        startup: true,
+        monitor: false,
+        repair: false,
+        seconds: 30,
+        notify: true,
+    };
+    w.reset(true);
+    assert_eq!(w.decide(&p, &old).unwrap(), Action::Apply);
+    let (m, _, changed) = w.check(&r, &p).await.unwrap();
+    assert!(changed);
+    assert_eq!(m, Mode::new("45").unwrap());
+    assert!(!w.active(&p));
+    p.monitor = true;
+    fail.store(true, Ordering::SeqCst);
+    assert!(!w.check(&r, &p).await.unwrap().2); // a redundant write would be rejected
+    fail.store(false, Ordering::SeqCst);
+    r.set(&old).await.unwrap();
+    assert_eq!(w.decide(&p, &old).unwrap(), Action::Report);
+    assert_eq!(w.check(&r, &p).await.unwrap().0, old);
+    assert_eq!(r.mode().await.unwrap(), old);
+    p.repair = true;
+    assert!(w.check(&r, &p).await.unwrap().2);
+    assert_eq!(r.mode().await.unwrap(), Mode::new("45").unwrap());
+    r.set(&old).await.unwrap();
+    fail.store(true, Ordering::SeqCst);
+    for i in 1..=3 {
+        assert!(w.check(&r, &p).await.is_err());
+        assert_eq!(w.failures, i)
+    }
+    assert!(w.paused);
+    assert_eq!(w.decide(&p, &old).unwrap(), Action::Halt);
+    fail.store(false, Ordering::SeqCst);
+    reject.store(true, Ordering::SeqCst);
+    let fresh = router();
+    assert!(fresh.login().await.unwrap_err().contains("108006"));
+    assert!(fresh.login().await.unwrap_err().contains("已停止"));
+    assert_eq!(posts.load(Ordering::SeqCst), 4);
     server.abort();
     std::fs::remove_file(db).unwrap()
 }

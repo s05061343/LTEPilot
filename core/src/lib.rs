@@ -1,3 +1,4 @@
+pub mod guard;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use reqwest::{cookie::Jar, Client, Url};
 use rusqlite::Connection;
@@ -89,6 +90,7 @@ fn parse(raw: &str) -> R<Fields> {
     Ok(f)
 }
 pub struct Router {
+    rejected: AtomicBool,
     base: Url,
     client: Client,
     jar: Arc<Jar>,
@@ -118,6 +120,7 @@ impl Router {
             .build()
             .map_err(err)?;
         let s = Self {
+            rejected: AtomicBool::new(false),
             base,
             client,
             jar,
@@ -180,16 +183,56 @@ impl Router {
         }
     }
     pub async fn login(&self) -> R<()> {
-        let state = self.get("/api/user/state-login").await.unwrap_or_default();
-        let kind = state
-            .get("password_type")
-            .map(String::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("4");
-        let tok = self.token().await?;
-        let pw = encode(&self.user, &self.password, &tok, kind)?;
-        let u = quick_xml::escape::escape(&self.user);
-        self.post("/api/user/login",&tok,format!("<request><Username>{u}</Username><Password>{pw}</Password><password_type>{kind}</password_type></request>")).await
+        if self.rejected.load(Ordering::SeqCst) {
+            return Err("帳號認證已停止，請手動登入".into());
+        }
+        for round in 0..2 {
+            let state = match self.get("/api/user/state-login").await {
+                Ok(v) => v,
+                Err(_) if round == 0 => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    continue;
+                }
+                Err(e) => return Err(format!("讀取登入方式失敗 · {e}")),
+            };
+            // Some older HiLink firmwares omit password_type in a valid response.
+            let kind = state
+                .get("password_type")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("4");
+            let tok = match self.token().await {
+                Ok(t) => t,
+                Err(_) if round == 0 => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    continue;
+                }
+                Err(e) => return Err(format!("取得 Session / Token 失敗 · {e}")),
+            };
+            let pw = encode(&self.user, &self.password, &tok, kind)?;
+            let u = quick_xml::escape::escape(&self.user);
+            let body=format!("<request><Username>{u}</Username><Password>{pw}</Password><password_type>{kind}</password_type></request>");
+            match self.post("/api/user/login", &tok, body).await {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if round == 0
+                        && matches!(
+                            e.as_str(),
+                            "Huawei API 125001" | "Huawei API 125002" | "Huawei API 125003"
+                        ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                Err(e) => {
+                    self.rejected.store(true, Ordering::SeqCst);
+                    return Err(format!("認證未確認，已停止自動登入 · {e}"));
+                }
+            }
+        }
+        Err("登入流程中斷".into())
+    }
+    pub fn rejected(&self) -> bool {
+        self.rejected.load(Ordering::SeqCst)
     }
     async fn read(&self, path: &str) -> R<Fields> {
         match self.get(path).await {
@@ -201,7 +244,10 @@ impl Router {
         }
     }
     pub async fn mode(&self) -> R<Mode> {
-        let f = self.read("/api/net/net-mode").await?;
+        let f = self
+            .read("/api/net/net-mode")
+            .await
+            .map_err(|e| format!("讀取頻段設定失敗 · {e}"))?;
         let m: Mode = serde_json::from_value(json!(f)).map_err(err)?;
         m.validate()?;
         Ok(m)

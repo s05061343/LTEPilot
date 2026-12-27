@@ -1,6 +1,6 @@
 {
   "productName": "LTEPilot",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "identifier": "io.github.s05061343.ltepilot",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,6 +12,7 @@
     "windows": [
       {
         "title": "LTEPilot",
+        "visible": false,
         "width": 1210,
         "height": 890,
         "minWidth": 780,

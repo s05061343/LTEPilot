@@ -18,7 +18,7 @@ jobs:
           - os: windows-latest
             target: aarch64-pc-windows-msvc
             bundles: nsis
-          - os: macos-15-intel
+          - os: macos-latest
             target: universal-apple-darwin
             bundles: dmg
           - os: ubuntu-22.04
@@ -60,7 +60,7 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Release LTEPilot v'))
     permissions:
       contents: write
     steps:
@@ -72,7 +72,9 @@ jobs:
       - run: |
           version=$(node -p 'require("./package.json").version')
           cd out
-          sha256sum * > SHA256SUMS.txt
+          test -f LTEPilot-Portable-x64.zip
+          ls LTEPilot*x64-setup.exe LTEPilot*arm64-setup.exe LTEPilot*.msi LTEPilot*.dmg LTEPilot*.deb LTEPilot*.AppImage
+          sha256sum LTEPilot* > SHA256SUMS.txt
           gh release create "v$version" --target "$GITHUB_SHA" --title "LTEPilot $version" --notes-file ../CHANGELOG.md ./*
         env:
           GH_TOKEN: ${{ github.token }}
