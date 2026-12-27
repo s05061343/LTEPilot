@@ -24,6 +24,10 @@ async fn roundtrip() {
     let url = format!("http://{}", l.local_addr().unwrap());
     let fail = Arc::new(AtomicBool::new(false));
     let deny = fail.clone();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let counter = writes.clone();
+    let lag = Arc::new(AtomicUsize::new(0));
+    let delay = lag.clone();
     let posts = Arc::new(AtomicUsize::new(0));
     let count = posts.clone();
     let reject = Arc::new(AtomicBool::new(false));
@@ -73,6 +77,7 @@ async fn roundtrip() {
                 "/api/device/signal" => "<band>3</band><rsrp>-89dBm</rsrp>",
                 "/api/monitoring/status" => "<CurrentNetworkType>1011</CurrentNetworkType>",
                 "/api/net/net-mode" if s.starts_with("POST") => {
+                    counter.fetch_add(1, Ordering::SeqCst);
                     if retry {
                         retry = false;
                         error = "125001"
@@ -89,6 +94,14 @@ async fn roundtrip() {
                             .to_string()
                     };
                     "OK"
+                }
+                "/api/net/net-mode"
+                    if delay.load(Ordering::SeqCst) > 0
+                        && mode.contains("<LTEBand>45</LTEBand>")
+                        && mode.contains("<NetworkMode>03</NetworkMode>") =>
+                {
+                    delay.fetch_sub(1, Ordering::SeqCst);
+                    "<NetworkMode>03</NetworkMode><NetworkBand>FFFF</NetworkBand><LTEBand>44</LTEBand>"
                 }
                 "/api/net/net-mode" => mode.as_str(),
                 _ => panic!("{path}"),
@@ -134,6 +147,7 @@ async fn roundtrip() {
         .scan(&cancel, 5, |v| {
             if v["phase"] == "start" {
                 cancel.store(true, Ordering::SeqCst);
+            } else if v["phase"] == "restore" {
                 fail.store(true, Ordering::SeqCst)
             }
         })
@@ -169,10 +183,16 @@ async fn roundtrip() {
     };
     w.reset(true);
     assert_eq!(w.decide(&p, &old).unwrap(), Action::Apply);
+    lag.store(4, Ordering::SeqCst);
     let (m, _, changed) = w.check(&r, &p).await.unwrap();
     assert!(changed);
-    assert_eq!(m, Mode::new("45").unwrap());
+    assert!(Mode::new("45").unwrap().matches(&m, false));
+    assert_eq!(m.network_band, old.network_band);
     assert!(!w.active(&p));
+    let before = writes.load(Ordering::SeqCst);
+    let same = r.apply(&Mode::new("45").unwrap(), false).await.unwrap();
+    assert!(same.verified && same.message.contains("未重複寫入"));
+    assert_eq!(writes.load(Ordering::SeqCst), before);
     p.monitor = true;
     fail.store(true, Ordering::SeqCst);
     assert!(!w.check(&r, &p).await.unwrap().2); // a redundant write would be rejected
@@ -183,7 +203,9 @@ async fn roundtrip() {
     assert_eq!(r.mode().await.unwrap(), old);
     p.repair = true;
     assert!(w.check(&r, &p).await.unwrap().2);
-    assert_eq!(r.mode().await.unwrap(), Mode::new("45").unwrap());
+    assert!(Mode::new("45")
+        .unwrap()
+        .matches(&r.mode().await.unwrap(), false));
     r.set(&old).await.unwrap();
     fail.store(true, Ordering::SeqCst);
     for i in 1..=3 {
@@ -193,6 +215,27 @@ async fn roundtrip() {
     assert!(w.paused);
     assert_eq!(w.decide(&p, &old).unwrap(), Action::Halt);
     fail.store(false, Ordering::SeqCst);
+    // Eight old reads exhaust the fast verification window. Only read again;
+    // there must be one POST in total and the original guard must resume.
+    let mut policy = p.clone();
+    policy.target = "44".into();
+    let mut late = Watch::default();
+    lag.store(8, Ordering::SeqCst);
+    let before = writes.load(Ordering::SeqCst);
+    let result = r.apply(&Mode::new("45").unwrap(), false).await.unwrap();
+    assert!(!result.verified);
+    assert!(result.message.contains("設定不符"));
+    assert_eq!(result.mode.unwrap().lte, "44");
+    late.finish_manual(&mut policy, result.expected, true, false);
+    assert!(late.paused);
+    assert!(
+        late.reconcile(&mut policy, r.mode().await.unwrap())
+            .unwrap()
+            .verified
+    );
+    assert!(late.active(&policy));
+    assert_eq!(policy.target, "45");
+    assert_eq!(writes.load(Ordering::SeqCst), before + 1);
     reject.store(true, Ordering::SeqCst);
     let fresh = router();
     assert!(fresh.login().await.unwrap_err().contains("108006"));
@@ -200,4 +243,44 @@ async fn roundtrip() {
     assert_eq!(posts.load(Ordering::SeqCst), 4);
     server.abort();
     std::fs::remove_file(db).unwrap()
+}
+#[test]
+fn delayed_manual_ack_resumes_only_synced_guard() {
+    let mut p = Policy {
+        target: "44".into(),
+        startup: false,
+        monitor: true,
+        repair: true,
+        seconds: 30,
+        notify: true,
+    };
+    let mut w = Watch::default();
+    let desired = Mode::new("45").unwrap();
+    let mut actual = desired.clone();
+    actual.network_band = "FFFF".into();
+    actual.lte = "000045".into();
+    assert!(desired.matches(&actual, false));
+    assert!(!desired.matches(&actual, true));
+    w.finish_manual(&mut p, desired.clone(), true, false);
+    assert!(!w.active(&p));
+    let mismatch = w.reconcile(&mut p, Mode::new("44").unwrap()).unwrap();
+    assert!(!mismatch.verified);
+    assert!(mismatch.message.contains("LTEBand 44"));
+    assert_eq!(p.target, "44");
+    let ok = w.reconcile(&mut p, actual.clone()).unwrap();
+    assert!(ok.verified);
+    assert!(w.active(&p));
+    assert_eq!(p.target, "45");
+    assert_eq!(w.decide(&p, &actual).unwrap(), Action::Keep);
+    assert!(w.reconcile(&mut p, actual.clone()).is_none());
+    w.finish_manual(&mut p, Mode::new("44").unwrap(), false, false);
+    assert!(
+        w.reconcile(&mut p, Mode::new("44").unwrap())
+            .unwrap()
+            .verified
+    );
+    assert!(w.paused);
+    assert_eq!(p.target, "45");
+    actual.network_mode = "00".into();
+    assert!(!desired.matches(&actual, false));
 }

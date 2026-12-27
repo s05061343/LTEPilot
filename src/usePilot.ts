@@ -268,6 +268,7 @@ export const usePilot = defineStore("pilot", () => {
     busy.value = true;
     try {
       await call("policy", next);
+      verifying.value = false;
       settings.value.policy = next;
       persist();
       guardPaused.value = false;
@@ -356,9 +357,38 @@ export const usePilot = defineStore("pilot", () => {
       await refresh();
     }
   }
+  type Verification = { verified: boolean; message: string; mode: Mode | null };
+  const verifying = ref(false),
+    applying = ref(false);
+  function verification(result: Verification, sync: boolean, target: string) {
+    if (result.mode) mode.value = result.mode;
+    verifying.value = !result.verified;
+    guardPaused.value = !sync || !result.verified;
+    checked.value = new Date().toLocaleTimeString();
+    const message =
+      result.message +
+      (result.verified
+        ? sync
+          ? " · 已同步目標"
+          : " · 依選擇保留暫停"
+        : " · 僅回讀，不重複寫入");
+    if (guardStatus.value !== message) note(message);
+    guardStatus.value = message;
+    if (result.verified && sync) {
+      settings.value.policy.target = plan.value.target = target;
+      persist();
+    }
+  }
   async function init() {
     await setBoot();
     try {
+      await listen<{ result: Verification; sync: boolean; target: string }>(
+        "verification",
+        ({ payload: v }) => {
+          if (logged.value && verifying.value)
+            verification(v.result, v.sync, v.target);
+        },
+      );
       await listen<{
         mode?: Mode;
         message: string;
@@ -402,6 +432,7 @@ export const usePilot = defineStore("pilot", () => {
     clearTimeout(timer);
     try {
       await call("logout");
+      verifying.value = false;
       waiting.value = false;
       logged.value = false;
       guardStatus.value = "";
@@ -434,40 +465,38 @@ export const usePilot = defineStore("pilot", () => {
     }
     try {
       if (op === "scan" && !(await events)) throw Error("無法接收掃描事件");
+      if (op === "set") {
+        const mask = draft.value,
+          sync = syncTarget.value;
+        applying.value = true;
+        const result = await call<Verification>("set", { mask, sync });
+        verification(result, sync, mask);
+        return;
+      }
       mode.value = await call<Mode>(
         op,
-        op === "scan"
-          ? Number(prefs.value.wait) || 18
-          : { mask: draft.value, sync: syncTarget.value },
+        op === "scan" ? Number(prefs.value.wait) || 18 : null,
       );
       pending.value = undefined;
-      if (op === "set" && syncTarget.value) {
-        settings.value.policy.target = plan.value.target = draft.value;
-        persist();
-        guardPaused.value = false;
-        guardStatus.value = "已同步目標";
-        note("手動套用並同步 · " + label(draft.value));
-      } else if (op !== "scan") {
+      if (op === "recover") {
         guardPaused.value = true;
         guardStatus.value = "手動變更後暫停，儲存設定即可恢復";
         note(guardStatus.value);
       }
-      if (op !== "set")
-        progress.value =
-          (failed
-            ? "掃描失敗"
-            : cancelled
-              ? "已取消"
-              : op === "scan"
-                ? "掃描完成"
-                : "復原完成") +
-          " · 已還原 " +
-          label(mode.value.LTEBand);
+      progress.value =
+        (failed
+          ? "掃描失敗"
+          : cancelled
+            ? "已取消"
+            : op === "scan"
+              ? "掃描完成"
+              : "復原完成") +
+        " · 已還原 " +
+        label(mode.value.LTEBand);
     } catch (e) {
       error.value = String(e);
       if (op === "set") {
-        guardPaused.value = true;
-        guardStatus.value = "套用未確認，守護已暫停";
+        note(String(e));
       }
       if (op === "scan") progress.value = "掃描中止 · 請檢查設定";
       try {
@@ -476,9 +505,10 @@ export const usePilot = defineStore("pilot", () => {
         error.value += " · 請重連確認";
       }
     } finally {
+      applying.value = false;
       scanning.value = false;
       busy.value = false;
-      await refresh(true);
+      await refresh(op !== "set" || verifying.value);
     }
   }
   async function cancel() {
@@ -555,6 +585,8 @@ export const usePilot = defineStore("pilot", () => {
     waiting,
     boot,
     syncTarget,
+    verifying,
+    applying,
     guardStatus,
     guardPaused,
     checked,

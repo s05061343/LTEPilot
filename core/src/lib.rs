@@ -51,10 +51,56 @@ impl Mode {
         number(&self.lte)?;
         Ok(())
     }
-    fn matches(&self, m: &Self) -> bool {
+    pub fn summary(&self) -> String {
+        format!(
+            "模式 {} / NetworkBand {} / LTEBand {}",
+            self.network_mode, self.network_band, self.lte
+        )
+    }
+    pub fn matches(&self, m: &Self, strict: bool) -> bool {
         number(&self.network_mode) == number(&m.network_mode)
-            && number(&self.network_band) == number(&m.network_band)
+            && (!strict && number(&self.network_mode) == Ok(3)
+                || number(&self.network_band) == number(&m.network_band))
             && number(&self.lte) == number(&m.lte)
+    }
+}
+#[derive(Debug, Serialize)]
+pub struct Verification {
+    pub mode: Option<Mode>,
+    #[serde(skip)]
+    pub expected: Mode,
+    pub message: String,
+    pub verified: bool,
+}
+impl Verification {
+    pub fn confirmed(expected: &Mode, actual: Mode, status: &str) -> Self {
+        let message = format!(
+            "{status} · 目標模式 {} / LTEBand {} · 回讀 {}",
+            expected.network_mode,
+            expected.lte,
+            actual.summary()
+        );
+        Self {
+            expected: expected.clone(),
+            mode: Some(actual),
+            message,
+            verified: true,
+        }
+    }
+    pub fn pending(expected: &Mode, read: R<Mode>) -> Self {
+        let detail = match &read {
+            Ok(m) => format!("設定不符 · 回讀 {}", m.summary()),
+            Err(e) => format!("無法回讀 · {e}"),
+        };
+        Self {
+            expected: expected.clone(),
+            mode: read.ok(),
+            message: format!("{detail} · 預期 {}", expected.summary()),
+            verified: false,
+        }
+    }
+    pub fn into_result(self) -> R<Mode> {
+        self.mode.filter(|_| self.verified).ok_or(self.message)
     }
 }
 fn encode(user: &str, pw: &str, token: &str, kind: &str) -> R<String> {
@@ -252,8 +298,7 @@ impl Router {
         m.validate()?;
         Ok(m)
     }
-    pub async fn set(&self, m: &Mode) -> R<()> {
-        m.validate()?;
+    async fn write_mode(&self, m: &Mode) -> R<()> {
         let body = quick_xml::se::to_string_with_root("request", m).map_err(err)?;
         for i in 0..2 {
             let tok = self.token().await?;
@@ -263,19 +308,60 @@ impl Router {
                         self.login().await?
                     }
                 }
-                Err(e) => return Err(e),
-                Ok(()) => {
-                    for _ in 0..4 {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        if self.mode().await.is_ok_and(|r| m.matches(&r)) {
-                            return Ok(());
-                        }
-                    }
-                    return Err("寫入後設定回讀不符或暫時無法連線".into());
-                }
+                result => return result,
             }
         }
         Err("請重新登入".into())
+    }
+    // Manual LTE selection owns only NetworkMode and LTEBand. Restoring a
+    // saved configuration, including its original NetworkBand, is stricter.
+    pub async fn apply(&self, m: &Mode, strict: bool) -> R<Verification> {
+        m.validate()?;
+        let current = self
+            .mode()
+            .await
+            .map_err(|e| format!("寫入前無法讀取，未送出變更 · {e}"))?;
+        if m.matches(&current, strict) {
+            return Ok(Verification::confirmed(
+                m,
+                current,
+                "設定已符合，未重複寫入",
+            ));
+        }
+        let mut request = m.clone();
+        if !strict {
+            request.network_band = current.network_band.clone()
+        }
+        self.write_mode(&request)
+            .await
+            .map_err(|e| format!("寫入未成功確認 · {} · {e}", request.summary()))?;
+        let mut last = Err("未收到有效設定".to_string());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        for delay in [500, 500, 1000, 1000, 1500, 2000, 2000, 2500] {
+            if tokio::time::timeout_at(deadline, tokio::time::sleep(Duration::from_millis(delay)))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, self.mode()).await {
+                Ok(Ok(actual)) if request.matches(&actual, strict) => {
+                    return Ok(Verification::confirmed(&request, actual, "寫入已確認"))
+                }
+                Ok(result) => last = result,
+                Err(_) => {
+                    last = Err("12 秒未完成回讀".into());
+                    break;
+                }
+            }
+            if self.rejected() {
+                break;
+            }
+        }
+        Ok(Verification::pending(&request, last))
+    }
+    pub async fn set(&self, m: &Mode) -> R<()> {
+        self.apply(m, true).await?.into_result().map(|_| ())
     }
     pub async fn sample(&self) -> R<Value> {
         let f = self.read("/api/device/signal").await?;
@@ -360,8 +446,9 @@ impl Router {
             }
             emit(json!({"band":b,"phase":"start"}));
             let result = async {
-                self.set(&Mode::new(&format!("{:X}", 1u64 << (b - 1)))?)
-                    .await?;
+                self.apply(&Mode::new(&format!("{:X}", 1u64 << (b - 1)))?, false)
+                    .await?
+                    .into_result()?;
                 for _ in 0..wait.clamp(5, 120) * 5 {
                     if cancel.load(Ordering::SeqCst) {
                         return Err("已取消".to_string());

@@ -14,13 +14,12 @@ const p = usePilot(),
   dialog = ref<HTMLDialogElement>(),
   action = ref<"scan" | "set" | "recover">("set");
 let chart: ECharts;
-const network = computed(() =>
-  p.latest?.network === "1011"
-    ? "4G+"
-    : p.latest?.network === "101"
-      ? "LTE"
-      : p.latest?.network || "—",
-);
+const network = computed(() => {
+  const code = String(p.latest?.network ?? "").trim();
+  if (code === "19" || code === "101") return "LTE (4G)";
+  if (code === "1011") return "4G+";
+  return code ? "未知（代碼 " + code + "）" : "—";
+});
 function band(b?: string) {
   return b ? "B" + String(b).replace(/^B/i, "") : "—";
 }
@@ -178,19 +177,24 @@ function scanState(b: number) {
         p.logged
           ? p.scanning
             ? "掃描中，守護暫停"
-            : p.guardPaused
-              ? "已暫停"
-              : p.settings.policy.monitor
-                ? "監測中"
-                : p.settings.policy.startup
-                  ? "登入時套用"
-                  : "未啟用"
+            : p.applying
+              ? "套用中"
+              : p.verifying
+                ? "等待回讀"
+                : p.guardPaused
+                  ? "已暫停"
+                  : p.settings.policy.monitor
+                    ? "監測中"
+                    : p.settings.policy.startup
+                      ? "登入時套用"
+                      : "未啟用"
           : "未連線"
       }}</em
       >　{{ label(p.settings.policy.target) }}　<small
         >{{ p.checked }} {{ p.guardStatus }}</small
       >
     </summary>
+    <p v-if="p.verifying">正在確認後續讀值。儲存守護設定會取消本次等待。</p>
     <fieldset :disabled="!p.logged || p.busy || !!p.pending">
       <div class="options">
         <label
@@ -256,10 +260,16 @@ function scanState(b: number) {
 
   <div class="line">
     <h1>連線總覽</h1>
-    <span
+    <span :title="'CurrentNetworkType = ' + (p.latest?.network || '—')"
       >目前主頻　<em>{{ band(p.latest?.band) }}</em
       >　 ·　網路　{{ network }}　 ·　副載波　未知</span
     >
+  </div>
+  <div role="status" v-if="p.applying" class="warn">
+    比對現有設定並確認寫入中，請稍候…
+  </div>
+  <div role="alert" v-else-if="p.verifying" class="warn">
+    等待確認 · {{ p.guardStatus }}
   </div>
   <div role="alert" v-if="p.error" class="warn">{{ p.error }}</div>
   <div v-if="p.pending" class="warn line">
@@ -336,7 +346,10 @@ function scanState(b: number) {
         <small>模式 {{ p.mode?.NetworkMode || "—" }}</small>
       </div>
       <p>
-        已套用　<em>{{ label(p.mode?.LTEBand) }}</em>
+        最近回讀　<em>{{ label(p.mode?.LTEBand) }}</em> <br /><small
+          >NetworkBand {{ p.mode?.NetworkBand || "—" }}　·　LTEBand
+          {{ p.mode?.LTEBand || "—" }}</small
+        >
       </p>
       <div id="bands">
         <Toggle
@@ -383,7 +396,7 @@ function scanState(b: number) {
         <button :disabled="p.busy" @click="p.draft = all">選擇全部 LTE</button
         ><button
           class="primary"
-          :disabled="p.locked || p.draft === '0'"
+          :disabled="p.locked || p.verifying || p.draft === '0'"
           @click="confirm('set')"
         >
           套用變更
@@ -411,7 +424,11 @@ function scanState(b: number) {
         >
           掃描 CSV</button
         ><button v-if="p.scanning" @click="p.cancel">取消並還原</button
-        ><button v-else :disabled="p.locked" @click="confirm('scan')">
+        ><button
+          v-else
+          :disabled="p.locked || p.verifying"
+          @click="confirm('scan')"
+        >
           開始掃描
         </button>
       </div>
@@ -451,7 +468,7 @@ function scanState(b: number) {
   </main>
   <footer>
     <small>關閉視窗會保留在系統匣　·　勾選記住密碼後使用系統憑證庫</small
-    ><small>LTEPilot 1.1.0</small>
+    ><small>LTEPilot 1.1.1</small>
   </footer>
   <dialog ref="dialog">
     <h2>

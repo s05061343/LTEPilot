@@ -1,5 +1,5 @@
 //! A single policy shared by startup application and periodic checks.
-use crate::{Mode, Router, R};
+use crate::{Mode, Router, Verification, R};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Policy {
@@ -31,6 +31,7 @@ pub struct Watch {
     pub first: bool,
     pub failures: u8,
     pub paused: bool,
+    pub verifying: Option<(Mode, bool)>,
 }
 impl Watch {
     pub fn reset(&mut self, first: bool) {
@@ -38,6 +39,24 @@ impl Watch {
             first,
             ..Default::default()
         }
+    }
+    pub fn finish_manual(&mut self, p: &mut Policy, target: Mode, sync: bool, verified: bool) {
+        self.reset(false);
+        self.paused = !sync || !verified;
+        if !verified {
+            self.verifying = Some((target, sync))
+        } else if sync {
+            p.target = target.lte
+        }
+    }
+    pub fn reconcile(&mut self, p: &mut Policy, actual: Mode) -> Option<Verification> {
+        let (target, sync) = self.verifying.clone()?;
+        if !target.matches(&actual, false) {
+            return Some(Verification::pending(&target, Ok(actual)));
+        }
+        let result = Verification::confirmed(&target, actual, "後續回讀已確認");
+        self.finish_manual(p, target, sync, true);
+        Some(result)
     }
     pub fn active(&self, p: &Policy) -> bool {
         !self.paused && (p.monitor || self.first && p.startup)
@@ -47,7 +66,7 @@ impl Watch {
         if !self.active(p) || self.failures >= 3 {
             return Ok(Action::Halt);
         }
-        if Mode::new(&p.target)?.matches(actual) {
+        if Mode::new(&p.target)?.matches(actual, false) {
             return Ok(Action::Keep);
         }
         if self.first && p.startup || p.monitor && p.repair {
@@ -70,7 +89,11 @@ impl Watch {
         match action {
             Action::Apply => {
                 let target = Mode::new(&p.target)?;
-                if let Err(e) = r.set(&target).await {
+                let result = r
+                    .apply(&target, false)
+                    .await
+                    .and_then(Verification::into_result);
+                if let Err(e) = &result {
                     self.failures += 1;
                     if self.failures >= 3 {
                         self.paused = true
@@ -85,7 +108,7 @@ impl Watch {
                 }
                 self.reset(false);
                 Ok((
-                    target,
+                    result?,
                     format!("已套用並回讀確認 · {prior} → {}", p.target),
                     true,
                 ))

@@ -159,7 +159,11 @@ async fn request(app: AppHandle, state: State<'_, Session>, op: String, data: Va
     match op.as_str() {
         "sample" => r.sample().await,
         "history" => Ok(json!(r.history()?)),
-        "mode" => Ok(json!(r.mode().await?)),
+        "mode" => {
+            let m = r.mode().await?;
+            device.reconcile(&app, m.clone());
+            Ok(json!(m))
+        }
         "pending" => Ok(json!(r.pending()?)),
         "set" | "scan" | "recover" => {
             state.working.store(true, Ordering::SeqCst);
@@ -171,6 +175,9 @@ async fn request(app: AppHandle, state: State<'_, Session>, op: String, data: Va
                 if r.pending()?.is_some() {
                     return Err("請先還原前次掃描".into());
                 }
+                if op == "scan" && device.watch.verifying.is_some() {
+                    return Err("請等待套用結果，或重新儲存守護設定".into());
+                }
                 if op == "scan" {
                     state.cancel.store(false, Ordering::SeqCst);
                     r.scan(&state.cancel, data.as_u64().unwrap_or(18), |event| {
@@ -179,13 +186,21 @@ async fn request(app: AppHandle, state: State<'_, Session>, op: String, data: Va
                     .await?;
                 } else {
                     let m = Mode::new(data["mask"].as_str().unwrap_or_default())?;
-                    device.watch.paused = true;
-                    r.set(&m).await?;
-                    if data["sync"] == true {
-                        device.policy.target = m.lte.clone();
-                        device.watch.reset(false)
-                    }
-                    return Ok(json!(m));
+                    let result = r.apply(&m, false).await?;
+                    device.watch.finish_manual(
+                        &mut device.policy,
+                        result.expected.clone(),
+                        data["sync"] == true,
+                        result.verified,
+                    );
+                    device.last.clear();
+                    device.next = Instant::now()
+                        + Duration::from_secs(if result.verified {
+                            device.policy.seconds
+                        } else {
+                            5
+                        });
+                    return Ok(json!(result));
                 }
             }
             device.next = Instant::now() + Duration::from_secs(device.policy.seconds);
@@ -257,6 +272,23 @@ impl Device {
         }
         info
     }
+    fn reconcile(&mut self, app: &AppHandle, m: Mode) {
+        if let Some(result) = self.watch.reconcile(&mut self.policy, m) {
+            let _ = app.emit(
+                "verification",
+                json!({"result":result,"sync":!self.watch.paused,"target":self.policy.target}),
+            );
+            self.next = Instant::now()
+                + Duration::from_secs(if result.verified {
+                    self.policy.seconds
+                } else {
+                    5
+                });
+            if result.verified {
+                self.last.clear()
+            }
+        }
+    }
     fn report(&mut self, app: &AppHandle, msg: String, mode: Option<Mode>, notify: bool) {
         let changed = self.last != msg;
         self.last = msg.clone();
@@ -318,6 +350,32 @@ async fn worker(app: AppHandle) {
                     continue;
                 }
             }
+        }
+        // The router acknowledged the write. Poll only; never re-post to obtain confirmation.
+        if d.watch.verifying.is_some() {
+            d.next = Instant::now() + Duration::from_secs(5);
+            if !d.r.rejected() {
+                match d.r.mode().await {
+                    Ok(m) => d.reconcile(&app, m),
+                    Err(e) => d.report(&app, format!("等待回讀 · {e}"), None, false),
+                }
+            }
+            continue;
+        }
+        if d.watch.paused && d.watch.failures >= 3 && !d.r.rejected() {
+            d.next = Instant::now() + Duration::from_secs(d.policy.seconds);
+            if let Ok(actual) = d.r.mode().await {
+                if Mode::new(&d.policy.target).is_ok_and(|m| m.matches(&actual, false)) {
+                    d.watch.reset(false);
+                    d.report(
+                        &app,
+                        format!("後續回讀已確認 · {}", actual.summary()),
+                        Some(actual),
+                        true,
+                    );
+                }
+            }
+            continue;
         }
         if !d.watch.active(&d.policy) {
             continue;
