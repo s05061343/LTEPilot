@@ -8,11 +8,12 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::PathBuf,
+    sync::Mutex,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub type R<T> = Result<T, String>;
 pub type Fields = HashMap<String, String>;
@@ -135,11 +136,28 @@ fn parse(raw: &str) -> R<Fields> {
     }
     Ok(f)
 }
+struct Transport {
+    client: Client,
+    jar: Arc<Jar>,
+}
+impl Transport {
+    fn new() -> R<Self> {
+        let jar = Arc::new(Jar::default());
+        let client = Client::builder()
+            .cookie_provider(jar.clone())
+            .no_proxy()
+            .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(err)?;
+        Ok(Self { client, jar })
+    }
+}
 pub struct Router {
     rejected: AtomicBool,
     base: Url,
-    client: Client,
-    jar: Arc<Jar>,
+    transport: Mutex<Transport>,
+    retry: Mutex<Option<(Instant, u64)>>,
     user: String,
     password: String,
     db: PathBuf,
@@ -157,19 +175,11 @@ impl Router {
         {
             return Err("請使用區網 IPv4 位址，例如 http://192.168.7.1".into());
         }
-        let jar = Arc::new(Jar::default());
-        let client = Client::builder()
-            .cookie_provider(jar.clone())
-            .no_proxy()
-            .timeout(Duration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(err)?;
         let s = Self {
             rejected: AtomicBool::new(false),
             base,
-            client,
-            jar,
+            transport: Mutex::new(Transport::new()?),
+            retry: Mutex::new(None),
             user,
             password,
             db,
@@ -182,7 +192,7 @@ impl Router {
     }
     async fn get(&self, path: &str) -> R<Fields> {
         let raw = self
-            .client
+            .http()
             .get(self.base.join(path).map_err(err)?)
             .send()
             .await
@@ -197,7 +207,10 @@ impl Router {
     async fn token(&self) -> R<String> {
         let f = self.get("/api/webserver/SesTokInfo").await?;
         if let Some(s) = f.get("SesInfo").filter(|s| s.starts_with("SessionID=")) {
-            self.jar
+            self.transport
+                .lock()
+                .unwrap()
+                .jar
                 .add_cookie_str(&format!("{}; Path=/", s), &self.base)
         }
         f.get("TokInfo")
@@ -207,7 +220,7 @@ impl Router {
     }
     async fn post(&self, path: &str, token: &str, body: String) -> R<()> {
         let raw = self
-            .client
+            .http()
             .post(self.base.join(path).map_err(err)?)
             .header("X-Requested-With", "XMLHttpRequest")
             .header("__RequestVerificationToken", token)
@@ -228,11 +241,44 @@ impl Router {
             Err("路由器未確認寫入".into())
         }
     }
+    fn http(&self) -> Client {
+        self.transport.lock().unwrap().client.clone()
+    }
+    pub fn reconnecting(&self) -> bool {
+        self.retry.lock().unwrap().is_some()
+    }
+    fn defer(&self) {
+        let mut retry = self.retry.lock().unwrap();
+        let seconds = retry.map_or(5, |(_, n)| (n * 2).min(60));
+        *retry = Some((Instant::now() + Duration::from_secs(seconds), seconds));
+    }
     pub async fn login(&self) -> R<()> {
+        if self
+            .retry
+            .lock()
+            .unwrap()
+            .is_some_and(|(due, _)| Instant::now() < due)
+        {
+            return Err("等待自動重連".into());
+        }
+        let result = self.authenticate().await;
+        if result.is_err()
+            && !self.rejected()
+            && result.as_ref().err().map(String::as_str) != Some("未知的登入類型")
+        {
+            self.defer()
+        } else {
+            *self.retry.lock().unwrap() = None
+        }
+        result
+    }
+    async fn authenticate(&self) -> R<()> {
         if self.rejected.load(Ordering::SeqCst) {
             return Err("帳號認證已停止，請手動登入".into());
         }
         for round in 0..2 {
+            // A new token must never be paired with cookies from an expired session.
+            *self.transport.lock().unwrap() = Transport::new()?;
             let state = match self.get("/api/user/state-login").await {
                 Ok(v) => v,
                 Err(_) if round == 0 => {
@@ -260,19 +306,23 @@ impl Router {
             let body=format!("<request><Username>{u}</Username><Password>{pw}</Password><password_type>{kind}</password_type></request>");
             match self.post("/api/user/login", &tok, body).await {
                 Ok(()) => return Ok(()),
-                Err(e)
-                    if round == 0
-                        && matches!(
-                            e.as_str(),
-                            "Huawei API 125001" | "Huawei API 125002" | "Huawei API 125003"
-                        ) =>
-                {
+                Err(e) if round == 0 && expired(&e) => {
                     tokio::time::sleep(Duration::from_millis(400)).await;
                 }
-                Err(e) => {
+                Err(e)
+                    if matches!(
+                        e.as_str(),
+                        "Huawei API 108001"
+                            | "Huawei API 108002"
+                            | "Huawei API 108006"
+                            | "Huawei API 108007"
+                            | "Huawei API 115002"
+                    ) =>
+                {
                     self.rejected.store(true, Ordering::SeqCst);
-                    return Err(format!("認證未確認，已停止自動登入 · {e}"));
+                    return Err(format!("帳號認證已停止，請確認帳密或帳號狀態 · {e}"));
                 }
+                Err(e) => return Err(e),
             }
         }
         Err("登入流程中斷".into())
@@ -281,13 +331,23 @@ impl Router {
         self.rejected.load(Ordering::SeqCst)
     }
     async fn read(&self, path: &str) -> R<Fields> {
-        match self.get(path).await {
-            Err(e) if expired(&e) => {
-                self.login().await?;
-                self.get(path).await
-            }
-            r => r,
+        if self.rejected() {
+            return Err("帳號認證已停止，請手動登入".into());
         }
+        // Monitoring and guard operations share this deadline under the device lock.
+        let retry = self.reconnecting();
+        if retry {
+            self.login().await?
+        }
+        let mut result = self.get(path).await;
+        if !retry && result.as_ref().is_err_and(|e| expired(e)) {
+            self.login().await?;
+            result = self.get(path).await;
+        }
+        if result.as_ref().is_err_and(|e| expired(e)) {
+            self.defer()
+        }
+        result
     }
     pub async fn mode(&self) -> R<Mode> {
         let f = self
@@ -301,12 +361,16 @@ impl Router {
     async fn write_mode(&self, m: &Mode) -> R<()> {
         let body = quick_xml::se::to_string_with_root("request", m).map_err(err)?;
         for i in 0..2 {
-            let tok = self.token().await?;
-            match self.post("/api/net/net-mode", &tok, body.clone()).await {
-                Err(e) if i == 0 && expired(&e) => {
-                    if !e.ends_with("125001") {
-                        self.login().await?
-                    }
+            let response = match self.token().await {
+                Ok(tok) => self.post("/api/net/net-mode", &tok, body.clone()).await,
+                Err(e) => Err(e),
+            };
+            match response {
+                Err(e) if i == 0 && e == "Huawei API 125001" => continue,
+                Err(e) if i == 0 && expired(&e) => self.login().await?,
+                Err(e) if expired(&e) => {
+                    self.defer();
+                    return Err(e);
                 }
                 result => return result,
             }

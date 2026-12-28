@@ -94,6 +94,9 @@ impl Watch {
                     .await
                     .and_then(Verification::into_result);
                 if let Err(e) = &result {
+                    if r.reconnecting() {
+                        return Err("等待自動重連".into());
+                    }
                     self.failures += 1;
                     if self.failures >= 3 {
                         self.paused = true

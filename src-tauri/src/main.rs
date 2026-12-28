@@ -90,7 +90,7 @@ async fn request(app: AppHandle, state: State<'_, Session>, op: String, data: Va
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let field = |k: &str| data[k].as_str().unwrap_or_default().to_owned();
         let saved = data["saved"] == true;
-        let auto = data["auto"] == true && saved;
+
         let password = if saved {
             vault(
                 json!({"addr":field("addr"),"user":field("user")}),
@@ -119,9 +119,9 @@ async fn request(app: AppHandle, state: State<'_, Session>, op: String, data: Va
         };
         device.watch.reset(true);
         if let Err(e) = device.r.login().await {
-            if auto && !device.r.rejected() && offline(&e) {
+            if saved && device.r.reconnecting() {
                 device.waiting = true;
-                device.next = Instant::now() + Duration::from_secs(10);
+                device.next = Instant::now() + Duration::from_secs(5);
                 *lock = Some(device);
                 return Ok(json!({"waiting":true,"warning":e}));
             }
@@ -226,11 +226,6 @@ fn policy(v: &Value) -> R<Policy> {
     p.validate()?;
     Ok(p)
 }
-fn offline(e: &str) -> bool {
-    e.contains("error sending request")
-        || e.contains("timed out")
-        || e.contains("503 Service Unavailable")
-}
 async fn vault(profile: Value, secret: Option<String>, delete: bool) -> R<String> {
     tauri::async_runtime::spawn_blocking(move || {
         let account = serde_json::to_string(&[
@@ -251,9 +246,13 @@ async fn vault(profile: Value, secret: Option<String>, delete: bool) -> R<String
                 .map_err(|_| "已登入，但系統憑證庫儲存失敗")?;
             Ok(String::new())
         } else {
-            entry
-                .get_password()
-                .map_err(|_| "找不到已儲存的密碼或系統憑證庫尚未解鎖，請手動登入".to_string())
+            entry.get_password().map_err(|e| {
+                match e {
+                    keyring::Error::NoEntry => "找不到已儲存的密碼，請重新輸入",
+                    _ => "系統憑證庫無法使用",
+                }
+                .to_owned()
+            })
         }
     })
     .await
@@ -268,6 +267,7 @@ impl Device {
         }
         match self.r.mode().await {
             Ok(m) => info["mode"] = json!(m),
+            Err(_) if self.r.reconnecting() => (),
             Err(e) => info["warning"] = json!(format!("已登入，但初始化頻段時失敗 · {e}")),
         }
         info
@@ -318,6 +318,13 @@ async fn worker(app: AppHandle) {
             continue;
         };
         let Some(d) = slot.as_mut() else { continue };
+        if !d.waiting && d.r.reconnecting() {
+            // Retry even when the tray webview has suspended its timers.
+            if d.r.login().await.is_err() {
+                continue;
+            }
+            let _ = app.emit("resumed", ());
+        }
         if Instant::now() < d.next {
             continue;
         }
@@ -327,23 +334,11 @@ async fn worker(app: AppHandle) {
                     d.waiting = false;
                     let _ = app.emit("connected", d.info().await);
                 }
-                Err(e) if offline(&e) && !d.r.rejected() => {
-                    d.report(
-                        &app,
-                        "尚未連上 B525，請確認電源與管理 IP。將繼續等待。".into(),
-                        None,
-                        true,
-                    );
-                    d.next = Instant::now() + Duration::from_secs(15);
+                Err(_) if d.r.reconnecting() => {
+                    // Router enforces the deadline shared with monitoring.
                     continue;
                 }
                 Err(e) => {
-                    d.report(
-                        &app,
-                        "無法自動登入，請確認帳號、密碼及路由器設定。".into(),
-                        None,
-                        true,
-                    );
                     let _ = app.emit("stopped", &e);
                     show(&app);
                     *slot = None;
@@ -388,7 +383,9 @@ async fn worker(app: AppHandle) {
                 if d.r.rejected() {
                     d.watch.paused = true
                 }
-                d.report(&app, e, None, true)
+                if !d.r.reconnecting() && !d.r.rejected() {
+                    d.report(&app, e, None, true)
+                }
             }
         }
         d.next = Instant::now() + Duration::from_secs(d.policy.seconds);

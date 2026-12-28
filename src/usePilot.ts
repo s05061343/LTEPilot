@@ -114,23 +114,28 @@ export const usePilot = defineStore("pilot", () => {
     try {
       const s = await call<Sample>("sample");
       if (id !== epoch) return;
+      if (stale.value) note("已恢復連線");
       latest.value = s;
       samples.value = [...samples.value.slice(-359), s];
       failures = 0;
       stale.value = false;
       status.value = "更新於 " + new Date(s.time).toLocaleTimeString();
-      if (manual) mode.value = await call<Mode>("mode");
+      if (manual || !mode.value) mode.value = await call<Mode>("mode");
     } catch (e) {
       if (id !== epoch) return;
       stale.value = true;
       failures++;
-      status.value = String(e);
-      if (/10800|10801|認證已停止|認證未確認/.test(String(e))) {
+      const last = latest.value
+        ? " · 最後更新 " + new Date(latest.value.time).toLocaleString()
+        : "";
+      if (String(e).includes("認證已停止")) {
         paused.value = true;
-        if (settings.value.auto) setAuto(false);
-        note("重新認證中止 · " + e);
-        error.value = "監控已暫停，請檢查連線或重新登入。" + e;
-      } else status.value += " · 等待重連";
+        status.value = "監控已暫停" + last;
+        fail(e);
+      } else {
+        if (failures === 1) note("連線暫時中斷 · " + e);
+        status.value = "自動重連中" + last;
+      }
     } finally {
       reading = false;
       schedule();
@@ -170,11 +175,26 @@ export const usePilot = defineStore("pilot", () => {
     };
   }
   function loadSettings() {
+    const key = "device:" + profile.value;
+    const stored = JSON.parse(localStorage.getItem(key) || "{}");
+    if (stored.remember && !stored.loginV2) {
+      // Legacy builds persisted auto=false on session failures. Only repair affected profiles.
+      if (
+        stored.auto === undefined ||
+        /已停止自動登入 · Huawei API 12500[123]/.test(
+          localStorage.getItem("journal:" + profile.value) || "",
+        )
+      )
+        stored.auto = true;
+      stored.loginV2 = true;
+      localStorage.setItem(key, JSON.stringify(stored));
+    }
     return {
       remember: false,
       auto: false,
       policy: defaults(),
-      ...JSON.parse(localStorage.getItem("device:" + profile.value) || "{}"),
+      loginV2: true,
+      ...stored,
     } as {
       remember: boolean;
       auto: boolean;
@@ -185,7 +205,7 @@ export const usePilot = defineStore("pilot", () => {
     plan = ref({ ...settings.value.policy }),
     remember = ref(settings.value.remember),
     auto = ref(settings.value.auto),
-    waiting = ref(false),
+    waiting = ref(settings.value.auto && settings.value.remember),
     boot = ref(false),
     syncTarget = ref(true),
     guardStatus = ref(""),
@@ -194,6 +214,14 @@ export const usePilot = defineStore("pilot", () => {
     notes = ref<string[]>(
       JSON.parse(localStorage.getItem("journal:" + profile.value) || "[]"),
     );
+  let retryVault: number | undefined;
+  watch(
+    remember,
+    (enabled) => {
+      if (enabled && !settings.value.remember) auto.value = true;
+    },
+    { flush: "sync" },
+  );
   watch(profile, () => {
     settings.value = loadSettings();
     remember.value = settings.value.remember;
@@ -326,10 +354,6 @@ export const usePilot = defineStore("pilot", () => {
         remember: remember.value,
         policy: settings.value.policy,
       });
-      if (info.vaultError) {
-        settings.value.auto = auto.value = false;
-        persist();
-      }
       if (info.waiting) {
         waiting.value = true;
         status.value = "等待路由器上線";
@@ -347,11 +371,19 @@ export const usePilot = defineStore("pilot", () => {
       }
       await connected(info);
     } catch (e) {
-      fail(e);
-      if (automatic) {
-        if (String(e).includes("認證未確認")) setAuto(false);
-        await call("attention");
+      if (
+        saved &&
+        String(e).includes("系統憑證庫") &&
+        !String(e).includes("找不到")
+      ) {
+        waiting.value = true;
+        status.value = "等待系統憑證庫解鎖";
+        retryVault = window.setTimeout(() => login("", true, true), 30000);
+        return;
       }
+      waiting.value = false;
+      fail(e);
+      if (automatic) await call("attention");
     } finally {
       busy.value = false;
       await refresh();
@@ -380,6 +412,7 @@ export const usePilot = defineStore("pilot", () => {
     }
   }
   async function init() {
+    if (waiting.value) status.value = "正在連線";
     await setBoot();
     try {
       await listen<{ result: Verification; sync: boolean; target: string }>(
@@ -403,6 +436,9 @@ export const usePilot = defineStore("pilot", () => {
         if (v.changed) note(v.message);
       });
       await listen<string>("notice-error", (e) => note(e.payload));
+      await listen("resumed", () => {
+        if (logged.value && !paused.value) void refresh();
+      });
       await listen<Info>("connected", async (e) => {
         if (!waiting.value) return;
         busy.value = true;
@@ -417,11 +453,11 @@ export const usePilot = defineStore("pilot", () => {
         waiting.value = false;
         status.value = "尚未連線";
         fail(e.payload);
-        setAuto(false);
       });
-      if (settings.value.auto && settings.value.remember)
+      if (waiting.value && settings.value.auto && settings.value.remember)
         await login("", true, true);
     } catch (e) {
+      waiting.value = false;
       fail("背景通訊初始化失敗 · " + e);
     }
   }
@@ -429,6 +465,7 @@ export const usePilot = defineStore("pilot", () => {
   async function logout() {
     busy.value = true;
     epoch++;
+    clearTimeout(retryVault);
     clearTimeout(timer);
     try {
       await call("logout");

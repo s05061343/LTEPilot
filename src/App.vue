@@ -90,7 +90,7 @@ function scanState(b: number) {
     ><small>B525s-65a　 /　 {{ p.prefs.addr }}</small
     ><button v-if="p.logged" :disabled="p.busy" @click="p.logout">
       中斷連線</button
-    ><small v-else>尚未連線</small>
+    ><small v-else-if="!p.waiting">尚未連線</small>
   </header>
   <form v-if="!p.logged && !p.waiting" class="line row" @submit.prevent="login">
     <label
@@ -167,8 +167,8 @@ function scanState(b: number) {
       開機後登入桌面時啟動至系統匣</label
     >
     <template v-if="p.waiting"
-      ><em>等待 B525 上線中…</em
-      ><button @click="p.logout">停止等待</button></template
+      ><em>{{ p.status }}…</em
+      ><button :disabled="p.busy" @click="p.logout">停止等待</button></template
     >
   </div>
   <details class="watcher">
@@ -251,7 +251,9 @@ function scanState(b: number) {
   </details>
   <details class="watcher">
     <summary>
-      登入與修復紀錄　<small>{{ p.notes[0] || "尚無紀錄" }}</small>
+      登入與修復紀錄　<small>{{
+        p.notes.length ? p.notes.length + " 筆" : "尚無紀錄"
+      }}</small>
     </summary>
     <div style="max-height: 180px; overflow: auto">
       <div v-for="(n, i) in p.notes" :key="i">{{ n }}</div>
@@ -468,7 +470,7 @@ function scanState(b: number) {
   </main>
   <footer>
     <small>關閉視窗會保留在系統匣　·　勾選記住密碼後使用系統憑證庫</small
-    ><small>LTEPilot 1.1.1</small>
+    ><small>LTEPilot 1.1.2</small>
   </footer>
   <dialog ref="dialog">
     <h2>
